@@ -3,12 +3,6 @@
 -- PURPOSE: Export all 8 clean data tables for the 5-Tab Power BI Dashboard
 --          into a single Excel (.xlsx) file (each SELECT query = 1 Sheet).
 -- Prerequisite: Must have executed 02_prepare_data_marts.sql beforehand.
--- HOW TO EXPORT A SINGLE .XLSX FILE IN DBEAVER:
---   1. Highlight all 8 SELECT queries below (from Sheet 1 to Sheet 8).
---   2. Press Alt + X (Execute SQL Script) to run them all simultaneously.
---   3. Right-click on the result tab bar (Result 1..8) -> Export Data -> XLSX.
---   4. Choose to export all Result sets into a single .xlsx file and name each
---      sheet exactly according to the comments at the top of each query.
 -- ============================================================================
 
 -- Ensure indexes exist so queries run fast
