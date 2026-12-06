@@ -1,0 +1,195 @@
+-- ============================================================================
+-- 0/ PERFORMANCE INDEXES (IDEMPOTENT - SKIPPED IF ALREADY EXISTS)
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_causal_lookup ON causal_data (PRODUCT_ID, STORE_ID, WEEK_NO);
+CREATE INDEX IF NOT EXISTS idx_tx_hh ON transaction_data (HOUSEHOLD_KEY);
+CREATE INDEX IF NOT EXISTS idx_tx_prod_store_wk ON transaction_data (PRODUCT_ID, STORE_ID, WEEK_NO);
+
+
+-- ============================================================================
+-- 1/ CLEAN & STANDARDIZE DATA (LOGICAL VIEWS)
+-- ============================================================================
+
+-- 1.1 Clean Product: standardize text fields, replace nulls with 'UNKNOWN'
+DROP VIEW IF EXISTS v_clean_product;
+CREATE VIEW v_clean_product AS
+SELECT
+    PRODUCT_ID,
+    COALESCE(NULLIF(TRIM(DEPARTMENT), ''), 'UNKNOWN') AS DEPARTMENT,
+    COALESCE(NULLIF(TRIM(COMMODITY_DESC), ''), 'UNKNOWN') AS COMMODITY_DESC,
+    COALESCE(NULLIF(TRIM(SUB_COMMODITY_DESC), ''), 'UNKNOWN') AS SUB_COMMODITY_DESC,
+    MANUFACTURER,
+    COALESCE(NULLIF(TRIM(BRAND), ''), 'UNKNOWN') AS BRAND,
+    COALESCE(NULLIF(TRIM(CURR_SIZE_OF_PRODUCT), ''), 'UNKNOWN') AS PRODUCT_SIZE
+FROM product;
+
+-- 1.2 Clean Transactions: remove negative/zero sales, standardize fiscal year, separate revenue & discount flows
+DROP VIEW IF EXISTS v_clean_transactions;
+CREATE VIEW v_clean_transactions AS
+SELECT
+    HOUSEHOLD_KEY,
+    BASKET_ID,
+    DAY,
+    WEEK_NO,
+    CASE WHEN WEEK_NO <= 51 THEN 'Year 1' ELSE 'Year 2' END AS FISCAL_YEAR,
+    TRANS_TIME,
+    STORE_ID,
+    PRODUCT_ID,
+    QUANTITY,
+    SALES_VALUE AS NET_RETAILER_REV,
+    ABS(RETAIL_DISC) AS LOYALTY_DISC_AMT,
+    ABS(COUPON_MATCH_DISC) AS RETAILER_MATCH_AMT,
+    ABS(COUPON_DISC) AS MFG_COUPON_AMT,
+    ROUND(SALES_VALUE - (RETAIL_DISC + COUPON_MATCH_DISC), 2) AS GROSS_SHELF_REV,
+    ROUND(SALES_VALUE + COUPON_DISC, 2) AS CUSTOMER_PAID_AMT,
+    CASE WHEN COUPON_DISC < 0 THEN 1 ELSE 0 END AS IS_COUPON_USED,
+    CASE WHEN RETAIL_DISC < 0 THEN 1 ELSE 0 END AS IS_LOYALTY_DISC_USED
+FROM transaction_data
+WHERE SALES_VALUE > 0 AND QUANTITY > 0;
+
+-- 1.3 Clean Causal: standardize DISPLAY and MAILER codes, create categorical flags
+DROP VIEW IF EXISTS v_clean_causal;
+CREATE VIEW v_clean_causal AS
+SELECT
+    PRODUCT_ID,
+    STORE_ID,
+    WEEK_NO,
+    TRIM(CAST(DISPLAY AS TEXT)) AS DISPLAY_CODE,
+    TRIM(CAST(MAILER AS TEXT)) AS MAILER_CODE,
+    CASE WHEN TRIM(CAST(DISPLAY AS TEXT)) = '0' THEN 'No Display' ELSE 'On Display' END AS DISPLAY_STATUS,
+    CASE WHEN TRIM(CAST(MAILER AS TEXT)) = '0' THEN 'No Mailer' ELSE 'In Mailer' END AS MAILER_STATUS
+FROM causal_data;
+
+-- 1.4 Clean Campaigns: calculate reach, pool, and true redemption metrics
+DROP VIEW IF EXISTS v_clean_campaigns;
+CREATE VIEW v_clean_campaigns AS
+WITH reach AS (
+    SELECT CAMPAIGN, DESCRIPTION, COUNT(DISTINCT HOUSEHOLD_KEY) AS TARGETED_HH
+    FROM campaign_table
+    GROUP BY CAMPAIGN, DESCRIPTION
+),
+pool AS (
+    SELECT CAMPAIGN, COUNT(DISTINCT COUPON_UPC) AS POOL_COUPONS
+    FROM coupon
+    GROUP BY CAMPAIGN
+),
+redeem AS (
+    SELECT
+        CAMPAIGN,
+        COUNT(DISTINCT HOUSEHOLD_KEY) AS REDEEMING_HH,
+        COUNT(*) AS TOTAL_REDEMPTIONS
+    FROM coupon_redempt
+    GROUP BY CAMPAIGN
+)
+SELECT
+    cd.CAMPAIGN,
+    cd.DESCRIPTION AS CAMPAIGN_TYPE,
+    cd.START_DAY,
+    cd.END_DAY,
+    (cd.END_DAY - cd.START_DAY + 1) AS DURATION_DAYS,
+    r.TARGETED_HH,
+    COALESCE(rd.REDEEMING_HH, 0) AS REDEEMING_HH,
+    ROUND(COALESCE(rd.REDEEMING_HH, 0) * 100.0 / NULLIF(r.TARGETED_HH, 0), 2) AS HH_CONVERSION_PCT,
+    CASE
+        WHEN cd.DESCRIPTION = 'TypeA' THEN r.TARGETED_HH * 16
+        ELSE r.TARGETED_HH * COALESCE(p.POOL_COUPONS, 0)
+    END AS ISSUED_COUPONS_EST,
+    COALESCE(rd.TOTAL_REDEMPTIONS, 0) AS REDEEMED_COUPONS,
+    ROUND(
+        COALESCE(rd.TOTAL_REDEMPTIONS, 0) * 100.0 /
+        NULLIF(CASE
+            WHEN cd.DESCRIPTION = 'TypeA' THEN r.TARGETED_HH * 16
+            ELSE r.TARGETED_HH * COALESCE(p.POOL_COUPONS, 0)
+        END, 0),
+    2) AS COUPON_REDEMPTION_PCT
+FROM campaign_desc cd
+JOIN reach r ON cd.CAMPAIGN = r.CAMPAIGN
+LEFT JOIN pool p ON cd.CAMPAIGN = p.CAMPAIGN
+LEFT JOIN redeem rd ON cd.CAMPAIGN = rd.CAMPAIGN;
+
+
+-- ============================================================================
+-- 2/ PREPARE DATA MARTS FOR POWER BI AND EDA (PHYSICAL TABLES)
+-- ============================================================================
+
+-- 2.1 Data Mart household profile: aggregate transactions, campaigns, and redemptions at household level
+DROP TABLE IF EXISTS dm_household_profile;
+CREATE TABLE dm_household_profile AS
+WITH hh_tx AS (
+    SELECT
+        HOUSEHOLD_KEY,
+        COUNT(DISTINCT BASKET_ID) AS TOTAL_TRIPS,
+        SUM(QUANTITY) AS TOTAL_UNITS,
+        ROUND(SUM(GROSS_SHELF_REV), 2) AS TOTAL_GROSS_REV,
+        ROUND(SUM(NET_RETAILER_REV), 2) AS TOTAL_NET_REV,
+        ROUND(SUM(LOYALTY_DISC_AMT + RETAILER_MATCH_AMT), 2) AS TOTAL_RETAILER_SUBSIDY,
+        ROUND(SUM(MFG_COUPON_AMT), 2) AS TOTAL_MFG_COUPON,
+        ROUND(SUM(CASE WHEN FISCAL_YEAR = 'Year 1' THEN NET_RETAILER_REV ELSE 0 END), 2) AS NET_REV_Y1,
+        ROUND(SUM(CASE WHEN FISCAL_YEAR = 'Year 2' THEN NET_RETAILER_REV ELSE 0 END), 2) AS NET_REV_Y2,
+        COUNT(DISTINCT CASE WHEN FISCAL_YEAR = 'Year 1' THEN BASKET_ID END) AS TRIPS_Y1,
+        COUNT(DISTINCT CASE WHEN FISCAL_YEAR = 'Year 2' THEN BASKET_ID END) AS TRIPS_Y2
+    FROM v_clean_transactions
+    GROUP BY HOUSEHOLD_KEY
+),
+hh_camp AS (
+    SELECT HOUSEHOLD_KEY, COUNT(DISTINCT CAMPAIGN) AS CAMPAIGNS_RECEIVED
+    FROM campaign_table
+    GROUP BY HOUSEHOLD_KEY
+),
+hh_redempt AS (
+    SELECT HOUSEHOLD_KEY, COUNT(*) AS COUPONS_REDEEMED
+    FROM coupon_redempt
+    GROUP BY HOUSEHOLD_KEY
+)
+SELECT
+    t.*,
+    ROUND(t.NET_REV_Y2 - t.NET_REV_Y1, 2) AS YOY_REV_CHANGE,
+    CASE
+        WHEN t.NET_REV_Y1 = 0 AND t.NET_REV_Y2 > 0 THEN 'New Y2'
+        WHEN t.NET_REV_Y2 = 0 AND t.NET_REV_Y1 > 0 THEN 'Churned Y2'
+        WHEN t.NET_REV_Y2 >= t.NET_REV_Y1 * 1.10 THEN 'Growing (+10%)'
+        WHEN t.NET_REV_Y2 <= t.NET_REV_Y1 * 0.90 THEN 'Declining (-10%)'
+        ELSE 'Stable'
+    END AS SPEND_SEGMENT,
+    COALESCE(c.CAMPAIGNS_RECEIVED, 0) AS CAMPAIGNS_RECEIVED,
+    COALESCE(r.COUPONS_REDEEMED, 0) AS COUPONS_REDEEMED,
+    CASE WHEN d.HOUSEHOLD_KEY IS NOT NULL THEN 1 ELSE 0 END AS HAS_DEMOGRAPHIC,
+    d.CLASSIFICATION_1,
+    d.CLASSIFICATION_2,
+    d.CLASSIFICATION_3,
+    d.CLASSIFICATION_4,
+    d.CLASSIFICATION_5
+FROM hh_tx t
+LEFT JOIN hh_camp c ON t.HOUSEHOLD_KEY = c.HOUSEHOLD_KEY
+LEFT JOIN hh_redempt r ON t.HOUSEHOLD_KEY = r.HOUSEHOLD_KEY
+LEFT JOIN hh_demographic d ON t.HOUSEHOLD_KEY = d.HOUSEHOLD_KEY;
+
+-- 2.2 Data Mart category execution: aggregate transactions by department, brand, fiscal year, display/mailer status, and coupon usage
+DROP TABLE IF EXISTS dm_category_execution;
+CREATE TABLE dm_category_execution AS
+SELECT
+    p.DEPARTMENT,
+    p.BRAND,
+    t.FISCAL_YEAR,
+    COALESCE(c.DISPLAY_STATUS, 'No Display') AS DISPLAY_STATUS,
+    COALESCE(c.MAILER_STATUS, 'No Mailer') AS MAILER_STATUS,
+    t.IS_COUPON_USED,
+    COUNT(*) AS LINE_ITEMS,
+    COUNT(DISTINCT t.BASKET_ID) AS BASKETS,
+    SUM(t.QUANTITY) AS TOTAL_UNITS,
+    ROUND(SUM(t.GROSS_SHELF_REV), 2) AS GROSS_SHELF_REV,
+    ROUND(SUM(t.NET_RETAILER_REV), 2) AS NET_RETAILER_REV,
+    ROUND(SUM(t.LOYALTY_DISC_AMT), 2) AS LOYALTY_DISC_AMT,
+    ROUND(SUM(t.RETAILER_MATCH_AMT), 2) AS RETAILER_MATCH_AMT,
+    ROUND(SUM(t.MFG_COUPON_AMT), 2) AS MFG_COUPON_AMT
+FROM v_clean_transactions t
+JOIN v_clean_product p ON t.PRODUCT_ID = p.PRODUCT_ID
+LEFT JOIN v_clean_causal c
+    ON t.PRODUCT_ID = c.PRODUCT_ID
+    AND t.STORE_ID = c.STORE_ID
+    AND t.WEEK_NO = c.WEEK_NO
+GROUP BY
+    p.DEPARTMENT, p.BRAND, t.FISCAL_YEAR,
+    COALESCE(c.DISPLAY_STATUS, 'No Display'),
+    COALESCE(c.MAILER_STATUS, 'No Mailer'),
+    t.IS_COUPON_USED;
