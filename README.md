@@ -1,17 +1,15 @@
-## Data Architecture & Schema Reference
-### 1. Standardized Views (Logical Cleaning Layer)
-| Object Name | Grain / Primary Key | Business Meaning & Key Engineered Metrics |
-| :--- | :--- | :--- |
-| **`v_clean_product`** | `PRODUCT_ID` | Standardized product catalog replacing missing text attributes (`DEPARTMENT`, `COMMODITY_DESC`, `SUB_COMMODITY_DESC`, `BRAND`, `PRODUCT_SIZE`) with `'UNKNOWN'`. |
-| **`v_clean_transactions`** | Transaction Line Item (`BASKET_ID` + `PRODUCT_ID`) | Valid positive sales records (`SALES_VALUE > 0`, `QUANTITY > 0`) split into `Year 1` (`WEEK_NO <= 51`) and `Year 2` (`WEEK_NO >= 52`). Separates financial flows into **Gross Shelf Revenue** (`GROSS_SHELF_REV`), **Net Retailer Revenue** (`NET_RETAILER_REV`), **Customer Out-of-Pocket Paid** (`CUSTOMER_PAID_AMT`), and binary flags (`IS_COUPON_USED`, `IS_LOYALTY_DISC_USED`). |
-| **`v_clean_causal`** | `PRODUCT_ID` + `STORE_ID` + `WEEK_NO` | Normalized store-level promotional execution flags converting raw codes into binary statuses: `DISPLAY_STATUS` (`No Display` vs. `On Display`) and `MAILER_STATUS` (`No Mailer` vs. `In Mailer`). |
-| **`v_clean_campaigns`** | `CAMPAIGN` | Campaign-level reach and true conversion table. Estimates actual issued coupons (`ISSUED_COUPONS_EST`) using the User Guide rule (`16 coupons/household` for personalized `TypeA`; full pool size for `TypeB`/`TypeC`) to compute both household conversion (`HH_CONVERSION_PCT`) and true coupon redemption rate (`COUPON_REDEMPTION_PCT`). |
+# Retail Promotion Effectiveness & Margin Optimization (dunnhumby)
 
----
+End-to-end Business Data Analytics project following the **PSO (Problem – Symptoms – Root Causes – Solutions)** framework on the *dunnhumby – The Complete Journey* dataset (2,500 households, 102 weeks, ~2.6M transactions).
 
-### 2. Analytical Data Marts (Aggregated Physical Tables for EDA & BI)
+## Repository Structure
+- `01_Scripts/`: Python database setup & SQL pipeline (`01_setup_database.py`, `02_prepare_data_marts.sql`, `03_diagnostic_queries.sql`, `04_clean_data_export.sql`).
+- `02_Outputs/`: Pre-exported clean summary workbook (`dashboard_data.xlsx` with 8 analytical sheets).
+- `03_Slide/`: Final PSO presentation deck (`Slide.pdf`).
+- `04_Dashboard/`: Interactive Power BI dashboard (`.pbix`).
+- `05_Data/raw/`: Placeholder directory for raw CSV files (excluded from Git due to GitHub's 100MB file size limit).
 
-| Object Name | Grain / Primary Key | Business Meaning & Key Engineered Metrics |
-| :--- | :--- | :--- |
-| **`dm_household_profile`** | `HOUSEHOLD_KEY` (2,500 households) | Household-level 2-year behavioral and financial profile combining trip frequency (`TRIPS_Y1`, `TRIPS_Y2`), net revenue (`NET_REV_Y1`, `NET_REV_Y2`), YoY revenue delta (`YOY_REV_CHANGE`), total retailer-funded subsidy (`TOTAL_RETAILER_SUBSIDY`), campaign exposure (`CAMPAIGNS_RECEIVED`), coupon redemptions (`COUPONS_REDEEMED`), and available demographic attributes (`CLASSIFICATION_1`–`5`). Segments households into `New Y2`, `Churned Y2`, `Growing (+10%)`, `Declining (-10%)`, and `Stable`. |
-| **`dm_category_execution`** | `DEPARTMENT` × `BRAND` × `FISCAL_YEAR` × `DISPLAY_STATUS` × `MAILER_STATUS` × `IS_COUPON_USED` | Pre-aggregated multi-dimensional fact table compressing line-item transactions and 36M+ `causal_data` rows to evaluate category revenue realization, retailer subsidy dilution (`LOYALTY_DISC_AMT`, `RETAILER_MATCH_AMT`), manufacturer coupon offsets (`MFG_COUPON_AMT`), and in-store display/mailer lift without heavy runtime joins. |
+## How to Reproduce
+1. **Download Raw Data:** Download the 8 raw CSV files from 'https://drive.google.com/file/d/1VXAVd1KhMCFw_8CbYU82r6Mctmrarhpq/view' and place them inside `05_Data/raw/`.
+2. **Build SQLite Database:** Run `python 01_Scripts/01_setup_database.py` from the project root to generate `dunnhumby.db` with indexes.
+3. **Run Data Marts & Export:** Connect DBeaver/DataGrip to `dunnhumby.db` and execute `02_prepare_data_marts.sql` $\rightarrow$ `03_diagnostic_queries.sql` $\rightarrow$ `04_clean_data_export.sql`.
